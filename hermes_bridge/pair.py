@@ -33,6 +33,7 @@ import binascii
 import io
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -63,6 +64,9 @@ ENV_KEYS = (
     # adapter's psutil discovery cannot see. Read here so the readiness check
     # probes the same port the adapter will.
     "HERMES_BRIDGE_API_PORT",
+    # Persisted here by ensure_dashboard_session_token() so the gateway, the
+    # spawned `hermes serve` child, and the bridge all share one token.
+    "HERMES_DASHBOARD_SESSION_TOKEN",
 )
 # Every inbound frame reports this one synthetic user id (adapter.py's two
 # build_source calls) — one phone or five, they are all "mobile".
@@ -141,6 +145,26 @@ def read_env(env_file: Path) -> dict:
 
 def to_ws(url: str) -> str:
     return url.replace("https:", "wss:", 1).replace("http:", "ws:", 1)
+
+
+def ensure_dashboard_session_token(
+    env_file: Path, env: dict, log: Callable[[str], None] = print
+) -> None:
+    """Keep one persistent dashboard session token for the gateway and bridge.
+
+    Hermes mints a fresh per-process token when HERMES_DASHBOARD_SESSION_TOKEN
+    is unset and withholds it from the served HTML in gated mode. Persisting
+    the value in ~/.hermes/.env makes the spawned `hermes serve` backend and
+    the bridge agree on the same token without a manual export.
+    """
+    if env.get("HERMES_DASHBOARD_SESSION_TOKEN"):
+        return
+    token = os.getenv("HERMES_DASHBOARD_SESSION_TOKEN") or secrets.token_urlsafe(32)
+    with env_file.open("a", encoding="utf-8") as handle:
+        handle.write(f"\nHERMES_DASHBOARD_SESSION_TOKEN={token}\n")
+    env["HERMES_DASHBOARD_SESSION_TOKEN"] = token
+    os.environ["HERMES_DASHBOARD_SESSION_TOKEN"] = token
+    log(f"Wrote HERMES_DASHBOARD_SESSION_TOKEN to {env_file} — dashboard auth stays shared")
 
 
 def to_http(url: str) -> str:
@@ -417,6 +441,15 @@ def readiness_checks(hermes_home: Path, env: dict) -> list:
             "re-run this script, or send /sethome from the app",
         ))
 
+    if env.get("HERMES_DASHBOARD_SESSION_TOKEN"):
+        checks.append((OK, "dashboard session token persisted — bridge and API share auth", ""))
+    else:
+        checks.append((
+            FAIL,
+            "dashboard session token missing — gated dashboard API returns 401",
+            "re-run this script to mint and persist HERMES_DASHBOARD_SESSION_TOKEN",
+        ))
+
     # WARN, never FAIL: the gateway starts this itself (adapter.py's LocalApi),
     # so at the moment this script runs it is normally, correctly, absent.
     port = dashboard_port(env)
@@ -677,6 +710,7 @@ def mint_invite(hermes_home: Path, *, env: Optional[dict] = None, relay_http: Op
 
     authorize_adapter_user(env_file, env, log)
     set_home_channel(env_file, env, profile_id, log)
+    ensure_dashboard_session_token(env_file, env, log)
     psk_hex = load_or_create_psk(hermes_home / "psk", log)
     return PairingInvite(
         token=token,

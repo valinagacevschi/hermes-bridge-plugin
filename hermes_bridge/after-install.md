@@ -43,6 +43,12 @@ serves it, as a child of the gateway that exits with it. Already run your own
 `HERMES_BRIDGE_START_API=0` turns the auto-start off. It logs to
 `~/.hermes/logs/hermes-bridge-api.log`.
 
+`pair.py` also persists `HERMES_DASHBOARD_SESSION_TOKEN` in `~/.hermes/.env`
+when it is missing, so the gateway, the spawned `hermes serve` backend, and
+the bridge share one dashboard session token even when Hermes' auth gate
+withholds the token from the served HTML. Restarting the gateway applies it;
+there is no manual export step.
+
 `pair.py --check` reports all of the above without touching the relay.
 
 **Pairing from inside Hermes: `/pair`.** Once the plugin is enabled, the same

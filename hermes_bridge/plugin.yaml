@@ -41,7 +41,7 @@ python_dependencies:
   # string nobody can scan, and a chat gets no QR at all. Hermes core pins qrcode==7.4.2 in its
   # messaging/dingtalk/feishu extras, so the range stays compatible with those.
   - qrcode>=7.4,<8
-# All three are written by pair.py, not typed by the user, so none belong in
+# All four are written by pair.py, not typed by the user, so none belong in
 # `requires_env` (which prompts at install time for values the relay has not
 # minted yet). Declaring them optional surfaces them in the `hermes config` UI
 # for inspection and re-pairing.
@@ -57,4 +57,8 @@ optional_env:
   - name: HERMES_BRIDGE_API_KEY
     description: "Laptop API key minted by pair.py (hb_...)"
     prompt: "HermLink API key"
+    password: true
+  - name: HERMES_DASHBOARD_SESSION_TOKEN
+    description: "Session token persisted by pair.py — shared with Hermes' local dashboard API"
+    prompt: "Hermes dashboard session token"
     password: true

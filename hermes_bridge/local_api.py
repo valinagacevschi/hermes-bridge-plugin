@@ -34,12 +34,18 @@ import re
 import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+#: Sentinel returned by LocalApi.request's internal attempt helper when a
+#: port could not answer (so ``None`` remains a valid JSON result).
+_UNRESOLVED = object()
 
 #: Dashboard defaults, tried in order. `hermes dashboard --port 0` binds an
 #: ephemeral port instead, which is what discover_dashboard_ports() is for.
@@ -61,6 +67,10 @@ _CONNECT_TIMEOUT_S = 0.3
 #: The dashboard is a plain process: it dies with its terminal, and a crash
 #: would otherwise leave every Agent tab dead until the gateway restarted.
 _SUPERVISE_INTERVAL_S = 30.0
+#: Process-table discovery is cached briefly so a burst of Agent-tab RPCs
+#: pays one psutil scan, not one per request. The cached port fast path still
+#: skips discovery entirely until it stops answering.
+_DISCOVERY_TTL_S = 5.0
 
 
 def gateway_profile_name(hermes_home: Optional[str] = None) -> str:
@@ -265,6 +275,34 @@ class LocalApi:
         #: operator runs their own.
         self._proc: Optional[subprocess.Popen] = None
         self._supervisor: Optional[asyncio.Task] = None
+        #: Short-lived discovery cache: (monotonic timestamp, owners map).
+        self._owners_cache: Optional[Dict[int, Dict[str, Any]]] = None
+        self._owners_cache_at: float = 0.0
+        self._owners_scan_lock = threading.Lock()
+
+    def _invalidate_discovery_cache(self) -> None:
+        self._owners_cache = None
+        self._owners_cache_at = 0.0
+
+    def _owners_cached(self) -> Optional[Dict[int, Dict[str, Any]]]:
+        if self._owners_cache is None:
+            return None
+        if time.monotonic() - self._owners_cache_at > _DISCOVERY_TTL_S:
+            return None
+        return self._owners_cache
+
+    def _scan_owners_cached(self) -> Dict[int, Dict[str, Any]]:
+        cached = self._owners_cached()
+        if cached is not None:
+            return cached
+        with self._owners_scan_lock:
+            cached = self._owners_cached()
+            if cached is not None:
+                return cached
+            owners = _scan_dashboards_owners()
+            self._owners_cache = owners
+            self._owners_cache_at = time.monotonic()
+            return owners
 
     def drop_port_cache(self, port: Optional[int] = None) -> None:
         """Forget a cached port (and its token) so the next call re-discovers.
@@ -334,9 +372,14 @@ class LocalApi:
            profile's dashboard.
 
         Runs a single psutil process walk; the per-candidate desktop checks
-        read only their owning pid's parent.
+        read only their owning pid's parent. Results are cached briefly.
         """
-        return self._candidates_from_scan(_scan_dashboards_owners())
+        return self._candidates_from_scan(self._scan_owners_cached())
+
+    async def dashboard_candidates_async(self) -> List[int]:
+        """Off-loop ``dashboard_candidates`` for async callers."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self.dashboard_candidates)
 
     def ports_to_probe(self) -> List[int]:
         """Candidates for a request — the dashboard's, plus api_server's."""
@@ -353,7 +396,7 @@ class LocalApi:
 
         Reuses one ``_scan_dashboards_owners()`` map for candidates and ownership.
         """
-        owners = _scan_dashboards_owners()
+        owners = self._scan_owners_cached()
         own = gateway_profile_name()
         for port in self._candidates_from_scan(owners):
             try:
@@ -509,15 +552,19 @@ class LocalApi:
           1. In-process cache (set once per gateway lifetime, cleared on 401)
           2. HERMES_SESSION_TOKEN env var (manual override — useful when HTML
              extraction fails on a Hermes version that changed the format)
-          3. Scrape from the served HTML
+          3. HERMES_DASHBOARD_SESSION_TOKEN env var (Hermes' provisioned
+             dashboard token — required when the auth gate withholds the token
+             from the served HTML)
+          4. Scrape from the served HTML
         """
         cached = self._tokens.get(port)
         if cached:
             return cached
-        env_token = os.getenv("HERMES_SESSION_TOKEN")
-        if env_token:
-            self._tokens[port] = env_token
-            return env_token
+        for env_name in ("HERMES_SESSION_TOKEN", "HERMES_DASHBOARD_SESSION_TOKEN"):
+            env_token = os.getenv(env_name)
+            if env_token:
+                self._tokens[port] = env_token
+                return env_token
         loop = asyncio.get_event_loop()
         token = await loop.run_in_executor(None, self._fetch_session_token, port)
         if token:
@@ -532,8 +579,8 @@ class LocalApi:
         method: str = "GET",
         body: Optional[Dict[str, Any]] = None,
     ) -> Any:
-        """Call ``path`` on whichever port answers: probe, cache, 401 refresh."""
-        loop = asyncio.get_event_loop()
+        """Call ``path`` on whichever port answers: cached fast path, then probe."""
+        loop = asyncio.get_running_loop()
         body_bytes = (
             (json.dumps(body).encode() if body is not None else b"{}")
             if method != "GET"
@@ -541,16 +588,17 @@ class LocalApi:
         )
         last_exc: Optional[Exception] = None
         dashboard_404: Optional[urllib.error.HTTPError] = None
+        tried: set = set()
 
-        for port in self.ports_to_probe():
+        async def _attempt(port: int) -> Any:
+            nonlocal last_exc, dashboard_404
             url = f"http://localhost:{port}{path}"
             token = await self.token(port)
-
             try:
                 result = await loop.run_in_executor(
                     None, _send, url, token, method, body_bytes
                 )
-                # Cache this port so future calls skip the probe loop.
+                # Cache this port so future calls skip discovery entirely.
                 self.port = port
                 return result
             except urllib.error.HTTPError as exc:
@@ -576,7 +624,8 @@ class LocalApi:
                     last_exc = exc
                     if port == self.port:
                         self.port = None
-                    continue
+                        self._invalidate_discovery_cache()
+                    return _UNRESOLVED
                 # 401: token stale — clear THIS port's token and retry once
                 # with a freshly extracted one.
                 self._tokens.pop(port, None)
@@ -597,15 +646,48 @@ class LocalApi:
                     logger.warning(
                         "[hermes_bridge] 401 from port %d and token re-extraction failed — "
                         "Hermes may require auth but SESSION_TOKEN__ is not in the HTML. "
-                        "Check Hermes version or set HERMES_SESSION_TOKEN env var.",
+                        "Check Hermes version or set HERMES_SESSION_TOKEN / "
+                        "HERMES_DASHBOARD_SESSION_TOKEN.",
                         port,
                     )
                     last_exc = exc
+                return _UNRESOLVED
             except Exception as exc:
                 last_exc = exc
                 # Clear port cache on connection-level errors.
                 if port == self.port:
                     self.port = None
+                    self._invalidate_discovery_cache()
+                return _UNRESOLVED
+
+        async def _try_ports(ports: List[int]) -> Any:
+            for port in ports:
+                if port in tried:
+                    continue
+                tried.add(port)
+                result = await _attempt(port)
+                if result is not _UNRESOLVED:
+                    return result
+            return _UNRESOLVED
+
+        # Fast path: a healthy cached port (or explicit override) is tried
+        # before any process-table discovery. This keeps the common Agent-tab
+        # RPC off psutil entirely.
+        fast_ports: List[int] = []
+        override = os.getenv("HERMES_BRIDGE_API_PORT", "").strip()
+        if override.isdigit():
+            fast_ports.append(int(override))
+        if self.port is not None:
+            fast_ports.append(self.port)
+        result = await _try_ports(_dedupe(fast_ports))
+        if result is not _UNRESOLVED:
+            return result
+
+        # Discovery runs off the event loop and its psutil scan is TTL-cached.
+        candidates = await loop.run_in_executor(None, self.ports_to_probe)
+        result = await _try_ports(candidates)
+        if result is not _UNRESOLVED:
+            return result
 
         raise dashboard_404 or last_exc or RuntimeError("no hermes api port reachable")
 

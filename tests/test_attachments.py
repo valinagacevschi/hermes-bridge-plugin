@@ -13,9 +13,11 @@ Run:
 or with any Python ≥3.8 that has websockets + PyNaCl installed.
 """
 
+import builtins
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -384,6 +386,117 @@ class TestInboundAttachments(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(captured_events), 1)
         self.assertEqual(captured_events[0].message_type, MessageType.TEXT)
+
+
+class TestAttachmentOffloading(unittest.IsolatedAsyncioTestCase):
+    """#183: file I/O and sealing/opening run in worker threads, not on the loop."""
+
+    def setUp(self):
+        self.adapter = _make_adapter()
+        self.adapter._ws.send = AsyncMock()
+        self.adapter._relay_url = "http://localhost:8082"
+        self.adapter._api_key = "test-key"
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        self._tmp.write(b"worker-thread image bytes")
+        self._tmp.close()
+
+    def tearDown(self):
+        os.unlink(self._tmp.name)
+        self._tmpdir.cleanup()
+
+    async def test_outbound_file_read_and_seal_run_off_event_loop(self):
+        import hermes_bridge.adapter as adapter_module
+
+        loop_thread = threading.get_ident()
+        read_threads = []
+        seal_threads = []
+        real_open = builtins.open
+        real_seal = seal_blob
+
+        def tracking_open(*args, **kwargs):
+            if args and args[0] == self._tmp.name:
+                read_threads.append(threading.get_ident())
+            return real_open(*args, **kwargs)
+
+        def tracking_seal(*args, **kwargs):
+            seal_threads.append(threading.get_ident())
+            return real_seal(*args, **kwargs)
+
+        with (
+            patch("builtins.open", side_effect=tracking_open),
+            patch.object(adapter_module, "seal_blob", side_effect=tracking_seal),
+            patch.object(self.adapter, "_upload_blob", AsyncMock(return_value="blob_1")),
+            patch.object(self.adapter, "_enqueue_durable", AsyncMock()),
+        ):
+            result = await self.adapter.send_image_file("chat-1", self._tmp.name)
+
+        self.assertTrue(result.success)
+        self.assertTrue(read_threads, "expected the attachment file to be read")
+        self.assertTrue(seal_threads, "expected the attachment to be sealed")
+        self.assertNotIn(loop_thread, read_threads, "attachment read blocked the event loop")
+        self.assertNotIn(loop_thread, seal_threads, "attachment seal blocked the event loop")
+
+    async def test_inbound_blob_open_runs_off_event_loop(self):
+        import hermes_bridge.adapter as adapter_module
+        from hermes_bridge.crypto import seal_blob as real_seal_blob
+
+        loop_thread = threading.get_ident()
+        open_threads = []
+        sealed = real_seal_blob(PROFILE, b"sealed payload", PSK)
+
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return sealed
+
+        real_open_blob = adapter_module.open_blob
+
+        def tracking_open_blob(*args, **kwargs):
+            open_threads.append(threading.get_ident())
+            return real_open_blob(*args, **kwargs)
+
+        with (
+            patch.object(adapter_module.urllib.request, "urlopen", return_value=_Response()),
+            patch.object(adapter_module, "open_blob", side_effect=tracking_open_blob),
+        ):
+            plaintext = await self.adapter._download_blob("blob_inbound")
+
+        self.assertEqual(plaintext, b"sealed payload")
+        self.assertTrue(open_threads, "expected the attachment blob to be opened")
+        self.assertNotIn(loop_thread, open_threads, "attachment open blocked the event loop")
+
+    async def test_inbound_file_write_runs_off_event_loop(self):
+        loop_thread = threading.get_ident()
+        write_threads = []
+        real_open = builtins.open
+        out_path = os.path.join(self._tmpdir.name, "blob_1_pic.png")
+
+        def tracking_open(*args, **kwargs):
+            if args and args[0] == out_path:
+                write_threads.append(threading.get_ident())
+            return real_open(*args, **kwargs)
+
+        with (
+            patch.object(
+                self.adapter, "_download_blob", AsyncMock(return_value=b"decrypted bytes")
+            ),
+            patch("hermes_bridge.adapter._INBOUND_MEDIA_DIR", self._tmpdir.name),
+            patch("builtins.open", side_effect=tracking_open),
+        ):
+            media_urls, media_types = await self.adapter._download_attachments_to_media(
+                [{"mime": "image/png", "blob_id": "blob_1", "name": "pic.png"}]
+            )
+
+        self.assertEqual(media_urls, [out_path])
+        self.assertEqual(media_types, ["image/png"])
+        self.assertTrue(write_threads, "expected the attachment to be written")
+        self.assertNotIn(loop_thread, write_threads, "attachment write blocked the event loop")
 
 
 if __name__ == "__main__":

@@ -207,19 +207,49 @@ def mint_token() -> str:
 def touch_chat(host, chat: Dict[str, Any]) -> None:
     chat["last_activity"] = time.monotonic()
 
+_SHARED_POLL_KEY = "shared"
+
+
+def _wake_poll(host) -> None:
+    event = getattr(host, "_bot_poll_wakeup", None)
+    if event is not None:
+        event.set()
+
+
 def start_poll(host, token: str) -> None:
+    chats = getattr(host, "_bot_chats", None)
+    if not isinstance(chats, dict) or token not in chats:
+        return
     tasks = getattr(host, "_bot_poll_tasks", None)
     if tasks is None:
         host._bot_poll_tasks = {}
         tasks = host._bot_poll_tasks
-    existing = tasks.get(token)
+    # A newly opened or active chat should poll on the next scheduler wake.
+    chats[token]["_poll_due_at"] = 0.0
+    existing = tasks.get(_SHARED_POLL_KEY)
     if existing is not None and not existing.done():
+        _wake_poll(host)
         return
-    tasks[token] = asyncio.ensure_future(poll_loop(host, token))
+    if getattr(host, "_bot_poll_wakeup", None) is None:
+        try:
+            host._bot_poll_wakeup = asyncio.Event()
+        except RuntimeError:
+            pass
+    tasks[_SHARED_POLL_KEY] = asyncio.ensure_future(poll_loop(host))
 
 async def stop_poll(host, token: str) -> None:
-    task = getattr(host, "_bot_poll_tasks", {}).pop(token, None)
+    chats = getattr(host, "_bot_chats", None)
+    if isinstance(chats, dict) and chats:
+        # Other chats still consume the shared poller.
+        _wake_poll(host)
+        return
+    tasks = getattr(host, "_bot_poll_tasks", None)
+    if not isinstance(tasks, dict):
+        return
+    task = tasks.pop(_SHARED_POLL_KEY, None)
     if task is None:
+        return
+    if task is asyncio.current_task() or task.done():
         return
     task.cancel()
     try:
@@ -276,52 +306,116 @@ def adopt_inflight_run(host, chat: Dict[str, Any], snap: Dict[str, Any]) -> Opti
         return str(chat["run_id"])
     return chat.get("run_id") if chat.get("was_running") else None
 
-async def poll_loop(host, token: str) -> None:
-    """Poll session.resume. Fast while in flight; slow when idle; stop after idle timeout."""
+async def _poll_chat_once(host, token: str, chat: Dict[str, Any]) -> float:
+    """One resume poll for a chat; returns the next poll delay."""
+    fast = float(getattr(host, "_bot_poll_fast_s", _BOT_POLL_FAST_S))
+    idle = float(getattr(host, "_bot_poll_idle_s", _BOT_POLL_IDLE_S))
+    try:
+        snap = await resume_chat(host, str(chat["name"]), str(chat["stored_id"]))
+    except _RpcError:
+        return idle
+    if getattr(host, "_bot_chats", {}).get(token) is not chat:
+        return idle
+    runtime = str(snap.get("session_id") or "").strip()
+    if runtime:
+        chat["runtime_handle"] = runtime
+    inflight = snap.get("inflight") if isinstance(snap.get("inflight"), dict) else {}
+    text = str((inflight or {}).get("assistant") or "")
+    running = bool(snap.get("running") or (inflight or {}).get("streaming"))
+    if chat.get("suppress_running_until_idle"):
+        if running:
+            return fast
+        chat["suppress_running_until_idle"] = False
+    run_id = str(chat.get("run_id") or "")
+    if running:
+        if not run_id:
+            run_id = str(uuid.uuid4())
+            chat["run_id"] = run_id
+        if text != chat.get("last_text"):
+            chat["last_text"] = text
+            await host._send_run_event(run_id, "message.delta", {"text": text}, done=False)
+        chat["was_running"] = True
+        return fast
+    if run_id and chat.get("was_running"):
+        await host._send_run_event(
+            run_id, "message.complete", {"text": text}, done=True
+        )
+        chat["was_running"] = False
+        chat["last_text"] = text
+    return idle
+
+async def poll_loop(host) -> None:
+    """Shared poller for every open Bot chat; sleeps until the next due chat.
+
+    One task drives all open chats (and is reusable by other consumers) and
+    exits when no consumers remain, so idle/background periods do no polling.
+    """
     try:
         while True:
-            chat = getattr(host, "_bot_chats", {}).get(token)
-            if chat is None:
+            chats = getattr(host, "_bot_chats", None)
+            if not isinstance(chats, dict) or not chats:
                 return
-            idle_s = getattr(host, "_bot_idle_timeout_s", _BOT_IDLE_TIMEOUT_S)
-            if time.monotonic() - float(chat.get("last_activity") or 0) > idle_s:
-                await expire_chat(host, token)
+            idle_s = float(getattr(host, "_bot_idle_timeout_s", _BOT_IDLE_TIMEOUT_S))
+            for tok, chat in list(chats.items()):
+                last_activity = float(chat.get("last_activity") or 0)
+                if time.monotonic() - last_activity > idle_s:
+                    await expire_chat(host, tok)
+            chats = getattr(host, "_bot_chats", None)
+            if not isinstance(chats, dict) or not chats:
                 return
-            try:
-                snap = await resume_chat(host, str(chat["name"]), str(chat["stored_id"]))
-            except _RpcError:
-                await asyncio.sleep(getattr(host, "_bot_poll_idle_s", _BOT_POLL_IDLE_S))
+
+            idle_delay = float(getattr(host, "_bot_poll_idle_s", _BOT_POLL_IDLE_S))
+            now = time.monotonic()
+            targets: List[tuple[str, Dict[str, Any]]] = []
+            next_due: Optional[float] = None
+            for tok, chat in list(chats.items()):
+                due_at = chat.get("_poll_due_at")
+                if due_at is None or now >= float(due_at):
+                    targets.append((tok, chat))
+                else:
+                    wait = float(due_at) - now
+                    if next_due is None or wait < next_due:
+                        next_due = wait
+                expire_wait = max(0.0, float(chat.get("last_activity") or 0) + idle_s - now)
+                if next_due is None or expire_wait < next_due:
+                    next_due = expire_wait
+
+            if targets:
+                results = await asyncio.gather(
+                    *[_poll_chat_once(host, tok, chat) for tok, chat in targets],
+                    return_exceptions=True,
+                )
+                for (tok, chat), result in zip(targets, results):
+                    delay = idle_delay
+                    if isinstance(result, BaseException):
+                        if isinstance(result, asyncio.CancelledError):
+                            raise result
+                        logger.debug("[hermes_bridge] bot poll failed: %s", result)
+                    elif result is not None:
+                        delay = float(result)
+                    current = getattr(host, "_bot_chats", {}).get(tok)
+                    if current is chat:
+                        chat["_poll_due_at"] = time.monotonic() + max(0.0, delay)
                 continue
-            runtime = str(snap.get("session_id") or "").strip()
-            if runtime:
-                chat["runtime_handle"] = runtime
-            inflight = snap.get("inflight") if isinstance(snap.get("inflight"), dict) else {}
-            text = str((inflight or {}).get("assistant") or "")
-            running = bool(snap.get("running") or (inflight or {}).get("streaming"))
-            if chat.get("suppress_running_until_idle"):
-                if running:
-                    await asyncio.sleep(getattr(host, "_bot_poll_fast_s", _BOT_POLL_FAST_S))
-                    continue
-                chat["suppress_running_until_idle"] = False
-            run_id = str(chat.get("run_id") or "")
-            if running:
-                if not run_id:
-                    run_id = str(uuid.uuid4())
-                    chat["run_id"] = run_id
-                if text != chat.get("last_text"):
-                    chat["last_text"] = text
-                    await host._send_run_event(run_id, "message.delta", {"text": text}, done=False)
-                chat["was_running"] = True
-                delay = getattr(host, "_bot_poll_fast_s", _BOT_POLL_FAST_S)
-            else:
-                if run_id and chat.get("was_running"):
-                    await host._send_run_event(
-                        run_id, "message.complete", {"text": text}, done=True
-                    )
-                    chat["was_running"] = False
-                    chat["last_text"] = text
-                delay = getattr(host, "_bot_poll_idle_s", _BOT_POLL_IDLE_S)
-            await asyncio.sleep(delay)
+
+            wait = next_due if next_due is not None else idle_delay
+            wake = getattr(host, "_bot_poll_wakeup", None)
+            if wake is None:
+                wake = asyncio.Event()
+                host._bot_poll_wakeup = wake
+            wake.clear()
+            sleep_task = asyncio.ensure_future(asyncio.sleep(max(0.0, wait)))
+            wake_task = asyncio.ensure_future(wake.wait())
+            try:
+                await asyncio.wait(
+                    {sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for task in (sleep_task, wake_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+            wake.clear()
     except asyncio.CancelledError:
         return
 
@@ -568,6 +662,8 @@ def clear_chats(host: Any) -> None:
         task.cancel()
     if hasattr(host, "_bot_poll_tasks"):
         host._bot_poll_tasks.clear()
+    if hasattr(host, "_bot_poll_wakeup"):
+        host._bot_poll_wakeup = None
     if hasattr(host, "_bot_chats"):
         host._bot_chats.clear()
 
