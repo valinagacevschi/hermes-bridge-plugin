@@ -631,5 +631,176 @@ class TestCoalescedDeltas(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(OperationDispatcher._HANDLER_NAMES["stream.snapshot"], "_rpc_stream_snapshot")
 
 
+class TestIncrementalStreamedEdits(unittest.IsolatedAsyncioTestCase):
+    """#183: pure appends compute only the appended tail; non-appends fall back."""
+
+    def setUp(self):
+        self.adapter = _make_adapter()
+        self.adapter._ws.send = AsyncMock()
+
+    @staticmethod
+    def _legacy_keep_append(previous, content):
+        prefix = 0
+        for old, new in zip(previous, content):
+            if old != new:
+                break
+            prefix += 1
+        return len(previous[:prefix].encode("utf-16-le")) // 2, content[prefix:]
+
+    async def test_payload_matches_legacy_implementation_for_appends_and_replacements(self):
+        self.adapter._init_stream_edits()
+        message_id = "msg-equiv"
+        self.adapter._stream_pending.add(message_id)
+        self.adapter._stream_reply_to[message_id] = "user-1"
+        self.adapter._stream_session_id[message_id] = "phone-1"
+        previous = ""
+
+        sequences = [
+            "Hello",
+            "Hello 😀",
+            "Hello 😀 world",
+            "Hello 😀 there",
+            "Completely different",
+            "Completely different ✅",
+        ]
+        for content in sequences:
+            payload = self.adapter._stream_edit_payload(message_id, content)
+            expected_keep, expected_append = self._legacy_keep_append(previous, content)
+            self.assertEqual(payload["keep"], expected_keep, content)
+            self.assertEqual(payload["append"], expected_append, content)
+            self.assertEqual(payload["reply_to"], "user-1")
+            self.assertEqual(payload["session_id"], "phone-1")
+            self.adapter._record_stream_edit(message_id, content, payload["rev"])
+            previous = content
+
+        final_payload = self.adapter._stream_edit_payload(
+            message_id, "Final ✅ answer", finalize=True
+        )
+        self.assertEqual(final_payload["content"], "Final ✅ answer")
+
+    async def test_pure_append_work_scales_with_appended_bytes(self):
+        import hermes_bridge.adapter as adapter_module
+
+        self._assert_work_is_linear_in_appended_bytes(adapter_module)
+
+    def _assert_work_is_linear_in_appended_bytes(self, adapter_module):
+        self.assertTrue(
+            hasattr(adapter_module, "_stream_utf16_len"),
+            "append path should expose incremental utf-16 work helper",
+        )
+        self.adapter._init_stream_edits()
+        message_id = "msg-linear"
+        self.adapter._stream_pending.add(message_id)
+        work = {"chars": 0}
+        real_utf16_len = adapter_module._stream_utf16_len
+
+        def counting_utf16_len(text):
+            work["chars"] += len(text)
+            return real_utf16_len(text)
+
+        appended_total = 0
+        steps = 300
+        chunk = "abcdefghij"
+        content = ""
+        with patch.object(
+            adapter_module, "_stream_utf16_len", side_effect=counting_utf16_len
+        ):
+            for _ in range(steps):
+                content += chunk
+                appended_total += len(chunk)
+                payload = self.adapter._stream_edit_payload(message_id, content)
+                self.assertEqual(payload["append"], chunk)
+                self.adapter._record_stream_edit(message_id, content, payload["rev"])
+
+        self.assertLessEqual(
+            work["chars"],
+            appended_total * 2 + len(chunk),
+            "append edits rescanned the accumulated answer instead of the appended tail",
+        )
+
+    def test_stream_edit_comparison_work_does_not_scan_prefix_on_append(self):
+        import hermes_bridge.adapter as adapter_module
+
+        self.assertTrue(
+            hasattr(adapter_module, "_stream_common_prefix_len"),
+            "non-append fallback should expose a bounded prefix scan helper",
+        )
+        self.adapter._init_stream_edits()
+        message_id = "msg-no-prefix-scan"
+        self.adapter._stream_pending.add(message_id)
+        text = "x" * 50_000
+        self.adapter._record_stream_edit(message_id, text, 0)
+        with patch.object(
+            adapter_module,
+            "_stream_common_prefix_len",
+            side_effect=AssertionError("append must not scan the prefix"),
+        ):
+            payload = self.adapter._stream_edit_payload(message_id, text + "tail")
+        self.assertEqual(payload["keep"], 50_000)
+        self.assertEqual(payload["append"], "tail")
+
+    def test_non_append_fallback_is_bounded_and_still_reconstructs_content(self):
+        import hermes_bridge.adapter as adapter_module
+
+        self.assertTrue(hasattr(adapter_module, "_STREAM_PREFIX_SCAN_LIMIT"))
+        self.adapter._init_stream_edits()
+        message_id = "msg-replace"
+        self.adapter._stream_pending.add(message_id)
+        limit = 64
+        with patch.object(adapter_module, "_STREAM_PREFIX_SCAN_LIMIT", limit):
+            previous = "a" * 5000 + "old"
+            self.adapter._record_stream_edit(message_id, previous, 0)
+            content = "a" * 5000 + "new"
+            payload = self.adapter._stream_edit_payload(message_id, content)
+        self.assertLessEqual(payload["keep"], limit)
+        rebuilt = previous.encode("utf-16-le")[: payload["keep"] * 2].decode("utf-16-le")
+        self.assertEqual(rebuilt + payload["append"], content)
+
+
+class TestBoundedSessionMaps(unittest.IsolatedAsyncioTestCase):
+    """#183: session/thread correlation maps are FIFO-bounded like message maps."""
+
+    async def test_thread_phone_session_map_evicts_oldest(self):
+        import hermes_bridge.adapter as adapter_module
+
+        adapter = _make_adapter()
+        with (
+            patch.object(adapter_module, "_THREAD_PHONE_SESSION_LIMIT", 3),
+            patch.object(adapter, "_bridge_thread_id", AsyncMock(side_effect=lambda payload, *a, **k: payload["thread"])),
+            patch.object(adapter, "build_source", return_value=MagicMock(thread_id="t")),
+        ):
+            for i in range(5):
+                await adapter._build_event(
+                    {
+                        "session_id": f"phone-{i}",
+                        "content": "hello",
+                        "thread": f"thread-{i}",
+                    }
+                )
+
+        self.assertLessEqual(len(adapter._thread_phone_session), 3)
+        self.assertNotIn("thread-0", adapter._thread_phone_session)
+        self.assertNotIn("thread-1", adapter._thread_phone_session)
+        self.assertEqual(adapter._thread_phone_session["thread-4"], "phone-4")
+
+    async def test_message_session_map_is_bounded_on_inbound_assignment(self):
+        import hermes_bridge.adapter as adapter_module
+
+        adapter = _make_adapter()
+        with (
+            patch.object(adapter_module, "_MESSAGE_SESSION_LIMIT", 3),
+            patch.object(adapter, "_bridge_thread_id", AsyncMock(return_value=None)),
+            patch.object(adapter, "build_source", return_value=MagicMock(thread_id=None)),
+        ):
+            for i in range(5):
+                await adapter._build_event(
+                    {"session_id": f"phone-{i}", "content": "hello", "msg_id": f"msg-{i}"}
+                )
+
+        self.assertLessEqual(len(adapter._message_session_id), 3)
+        self.assertNotIn("msg-0", adapter._message_session_id)
+        self.assertEqual(adapter._message_session_id["msg-4"], "phone-4")
+
+
 if __name__ == "__main__":
     unittest.main()

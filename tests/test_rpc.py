@@ -1046,6 +1046,20 @@ class TestHermesSessionTokenIsPerPort(unittest.IsolatedAsyncioTestCase):
     discovery can still return more than one port for this profile.
     """
 
+    def setUp(self):
+        self._env = patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        os.environ.pop("HERMES_SESSION_TOKEN", None)
+        os.environ.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
+
+    async def test_dashboard_session_token_env_is_used_when_manual_override_absent(self):
+        adapter = _make_adapter()
+        os.environ["HERMES_DASHBOARD_SESSION_TOKEN"] = "dash-token"
+        token = await adapter._api.token(9119)
+
+        assert token == "dash-token", "provisioned dashboard token must authenticate the bridge"
+
     async def test_token_cached_for_one_port_is_not_reused_for_another(self):
         adapter = _make_adapter()
         adapter._api._tokens = {9119: "token-for-9119"}
@@ -1609,6 +1623,53 @@ class TestSessionSearch(unittest.IsolatedAsyncioTestCase):
         mock_get.assert_awaited_once_with(
             "/api/sessions/search?q=release+%26+notes&limit=20"
         )
+
+
+class TestSessionBranchPaginationTermination(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.adapter = _make_adapter()
+        self.adapter._resolve_core_profile = AsyncMock(return_value=None)
+        self.adapter._gateway_session_id = AsyncMock(return_value="source")
+        self.adapter._api.get = AsyncMock(
+            return_value={"sessions": [{"id": "source", "title": "Title"}]}
+        )
+        self.adapter._local_rpc = AsyncMock()
+
+    def _full_page(self, prefix, count=500):
+        return {
+            "messages": [
+                {"id": f"{prefix}-{i}", "role": "user", "content": "hello"}
+                for i in range(count)
+            ]
+        }
+
+    async def test_stops_when_page_repeats_without_progress(self):
+        from hermes_bridge.adapter import _RpcError
+
+        page = self._full_page("same")
+        self.adapter._api.get_on_working_port = AsyncMock(
+            side_effect=[page, page, page, page]
+        )
+        with self.assertRaises(_RpcError) as caught:
+            await self.adapter._rpc_sessions_branch(
+                {"id": "source", "through_message_id": "missing"}
+            )
+        self.assertEqual(str(caught.exception), "message_not_found")
+        self.assertLessEqual(self.adapter._api.get_on_working_port.await_count, 2)
+
+    async def test_stops_at_explicit_page_upper_bound(self):
+        import hermes_bridge.adapter as adapter_module
+        from hermes_bridge.adapter import _RpcError
+
+        pages = [self._full_page(f"page-{i}") for i in range(6)]
+        self.adapter._api.get_on_working_port = AsyncMock(side_effect=pages)
+        with patch.object(adapter_module, "_BRANCH_MAX_PAGES", 3):
+            with self.assertRaises(_RpcError) as caught:
+                await self.adapter._rpc_sessions_branch(
+                    {"id": "source", "through_message_id": "missing"}
+                )
+        self.assertEqual(str(caught.exception), "message_not_found")
+        self.assertEqual(self.adapter._api.get_on_working_port.await_count, 3)
 
 
 if __name__ == "__main__":

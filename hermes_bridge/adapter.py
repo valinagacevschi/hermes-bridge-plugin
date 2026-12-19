@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import quote, urlencode
 
 import websockets
@@ -90,6 +90,8 @@ from .streaming_voice import (
 )
 
 _LIVE_EDIT_INTERVAL_S = 0.8
+#: Explicit timeout for one local JSON-RPC call, covering both send and recv.
+_LOCAL_RPC_TIMEOUT_S = 30.0
 
 logger = logging.getLogger(__name__)
 _PRIVATE_IMPORT_WARNED: set[str] = set()
@@ -150,6 +152,49 @@ _BUNDLE_MARKER = " skill bundle,"
 _BUNDLE_USER_INSTRUCTION = "\nUser instruction: "
 _BUNDLE_FIRST_SKILL_BLOCK = "\n\n[Loaded as part of the "
 _THREAD_CORE_PROFILE_LIMIT = 2000
+_THREAD_PHONE_SESSION_LIMIT = 1024
+_MESSAGE_SESSION_LIMIT = 1024
+_MESSAGE_REPLY_TO_LIMIT = 512
+_BRANCH_MAX_PAGES = 200
+_STREAM_PREFIX_SCAN_LIMIT = 4096
+
+
+def _stream_utf16_len(text: str) -> int:
+    """UTF-16 code-unit length of ``text`` (phone string indices)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _stream_edit_prefix(
+    previous: str, content: str, previous_units: int
+) -> Tuple[int, int]:
+    """Return (prefix code points, UTF-16 units kept) for a streamed edit."""
+    if content.startswith(previous):
+        return len(previous), previous_units
+    prefix = _stream_common_prefix_len(previous, content, _STREAM_PREFIX_SCAN_LIMIT)
+    return prefix, _stream_utf16_len(previous[:prefix])
+
+
+def _stream_common_prefix_len(previous: str, content: str, limit: int) -> int:
+    """Common prefix length in code points, bounded by ``limit``."""
+    bound = min(len(previous), len(content), max(0, int(limit)))
+    prefix = 0
+    while prefix < bound and previous[prefix] == content[prefix]:
+        prefix += 1
+    return prefix
+
+
+def _remember_bounded(mapping: Dict[str, Any], key: str, value: Any, limit: int) -> None:
+    """Insert ``key`` as newest and evict the oldest entries beyond ``limit``."""
+    mapping.pop(key, None)
+    mapping[key] = value
+    while len(mapping) > limit:
+        mapping.pop(next(iter(mapping)), None)
+
+
+class _PendingPrompt(NamedTuple):
+    kind: str
+    fields: Dict[str, Any]
+    deadline: float
 
 
 def _thread_core_profile_path(profile_id: str) -> str:
@@ -704,7 +749,7 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         # every other in-process-only Hermes core pending-state dict
         # (tools.approval._gateway_queues, tools.slash_confirm, etc. are
         # themselves in-memory too).
-        self._pending_prompts: Dict[str, Dict[str, Any]] = {}
+        self._pending_prompts: Dict[str, _PendingPrompt] = {}
         # msg_ids of streamed replies whose preview went out but whose
         # terminal edit_message(finalize=True) has not landed yet. A streaming
         # preview is deliberately not persisted, so if the stream dies before
@@ -740,6 +785,8 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         # Local JSON-RPC door to Hermes' /api/ws. Isolated from the relay
         # socket and opened lazily for Bot and connector health operations.
         self._local_ws = None
+        self._local_ws_reader: Optional[asyncio.Task] = None
+        self._local_ws_pending: Dict[int, asyncio.Future] = {}
         self._local_ws_lock: Optional[asyncio.Lock] = None
         self._local_ws_next_id: int = 1
         # Opaque chat token → {name, stored_id, runtime_handle, run_id, …}.
@@ -1054,24 +1101,28 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         )
         if outbound_session_id:
             payload["session_id"] = outbound_session_id
-            self._message_session_id[msg_id] = outbound_session_id
+            _remember_bounded(
+                self._message_session_id, msg_id, outbound_session_id, _MESSAGE_SESSION_LIMIT
+            )
             if (
                 isinstance(thread_id, str)
                 and thread_id
                 and is_continuation_thread(thread_id)
                 and thread_id not in self._thread_phone_session
             ):
-                self._thread_phone_session[thread_id] = outbound_session_id
+                _remember_bounded(
+                    self._thread_phone_session,
+                    thread_id,
+                    outbound_session_id,
+                    _THREAD_PHONE_SESSION_LIMIT,
+                )
         if reply_to:
             self._message_reply_to[msg_id] = reply_to
-        while len(self._message_reply_to) > 512:
+        while len(self._message_reply_to) > _MESSAGE_REPLY_TO_LIMIT:
             oldest = next(iter(self._message_reply_to))
             self._message_revisions.pop(oldest, None)
             self._message_session_id.pop(oldest, None)
             self._message_reply_to.pop(oldest, None)
-        # Every routed assistant message records its session; bound it too.
-        while len(self._message_session_id) > 1024:
-            self._message_session_id.pop(next(iter(self._message_session_id)), None)
         if attachments:
             payload["attachments"] = attachments
 
@@ -1187,12 +1238,13 @@ class HermesBridgeAdapter(BasePlatformAdapter):
                 task.cancel()
             self._stream_stash.pop(message_id, None)
 
-        payload = self._stream_edit_payload(message_id, content, finalize=finalize)
+        delta = None if finalize else self._stream_edit_delta(message_id, content)
+        payload = self._stream_edit_payload(message_id, content, finalize=finalize, delta=delta)
         if finalize:
             payload["final"] = True
         else:
             # Reserve the delta base before socket I/O can admit another edit.
-            self._record_stream_edit(message_id, content, payload["rev"])
+            self._record_stream_edit(message_id, content, payload["rev"], delta=delta)
 
         # Only the terminal edit is durable — an intermediate tick is a live
         # preview that the next one replaces.
@@ -1243,6 +1295,7 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         self._stream_immediate = getattr(self, "_stream_immediate", {})
         self._stream_text = getattr(self, "_stream_text", {})
         self._stream_rev = getattr(self, "_stream_rev", {})
+        self._stream_utf16_units = getattr(self, "_stream_utf16_units", {})
 
     def _clear_stream_edit(self, message_id: str) -> None:
         self._init_stream_edits()
@@ -1251,19 +1304,25 @@ class HermesBridgeAdapter(BasePlatformAdapter):
             task.cancel()
         for values in (
             self._stream_last_live, self._stream_stash, self._stream_immediate,
-            self._stream_text, self._stream_rev,
+            self._stream_text, self._stream_rev, self._stream_utf16_units,
         ):
             values.pop(message_id, None)
 
-    def _stream_edit_payload(
-        self, message_id: str, content: str, *, finalize: bool = False
-    ) -> Dict[str, Any]:
+    def _stream_edit_delta(self, message_id: str, content: str) -> Tuple[int, int]:
         previous = self._stream_text.get(message_id, "")
-        prefix = 0
-        for old, new in zip(previous, content):
-            if old != new:
-                break
-            prefix += 1
+        previous_units = self._stream_utf16_units.get(message_id)
+        if previous_units is None:
+            previous_units = _stream_utf16_len(previous)
+        return _stream_edit_prefix(previous, content, previous_units)
+
+    def _stream_edit_payload(
+        self,
+        message_id: str,
+        content: str,
+        *,
+        finalize: bool = False,
+        delta: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "role": "assistant",
             "msg_id": message_id,
@@ -1273,8 +1332,8 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         if finalize:
             payload["content"] = content
         else:
-            # Count whole code points first so the phone never slices a surrogate pair.
-            payload["keep"] = len(content[:prefix].encode("utf-16-le")) // 2
+            prefix, keep = delta if delta is not None else self._stream_edit_delta(message_id, content)
+            payload["keep"] = keep
             payload["append"] = content[prefix:]
         for key, values in (
             ("reply_to", self._stream_reply_to),
@@ -1284,10 +1343,21 @@ class HermesBridgeAdapter(BasePlatformAdapter):
                 payload[key] = values[message_id]
         return payload
 
-    def _record_stream_edit(self, message_id: str, content: str, rev: int) -> None:
+    def _record_stream_edit(
+        self,
+        message_id: str,
+        content: str,
+        rev: int,
+        *,
+        delta: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        self._init_stream_edits()
+        prefix, keep = delta if delta is not None else self._stream_edit_delta(message_id, content)
+        units = keep + _stream_utf16_len(content[prefix:])
         self._stream_text[message_id] = content
         self._stream_rev[message_id] = rev
         self._stream_last_live[message_id] = time.monotonic()
+        self._stream_utf16_units[message_id] = units
 
     async def _flush_stream_edit(self, message_id: str) -> None:
         try:
@@ -1300,8 +1370,9 @@ class HermesBridgeAdapter(BasePlatformAdapter):
                 return
             if content is None:
                 return
-            payload = self._stream_edit_payload(message_id, content)
-            self._record_stream_edit(message_id, content, payload["rev"])
+            delta = self._stream_edit_delta(message_id, content)
+            payload = self._stream_edit_payload(message_id, content, delta=delta)
+            self._record_stream_edit(message_id, content, payload["rev"], delta=delta)
             result = await self._deliver(message_id, payload, category="turn_complete", durable=False)
             if message_id not in self._stream_pending:
                 return
@@ -1374,13 +1445,14 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         notice = "⚠️ Couldn't deliver the attachment."
         fallback_text = f"{caption}\n{notice}" if caption else notice
         try:
-            with open(local_path, "rb") as f:
-                plaintext = f.read()
+            plaintext = await asyncio.to_thread(self._read_attachment_bytes, local_path)
         except OSError as exc:
             logger.warning("[hermes_bridge] attachment read failed for %s: %s", local_path, exc)
             return await self.send(chat_id=chat_id, content=fallback_text, reply_to=reply_to, metadata=metadata)
 
-        sealed = seal_blob(self._profile_id, plaintext, self._psk)
+        sealed = await asyncio.to_thread(
+            seal_blob, self._profile_id, plaintext, self._psk
+        )
         try:
             blob_id = await self._upload_blob(sealed, mime)
         except Exception as exc:
@@ -1397,6 +1469,11 @@ class HermesBridgeAdapter(BasePlatformAdapter):
             metadata=metadata,
             attachments=[attachment],
         )
+
+    @staticmethod
+    def _read_attachment_bytes(local_path: str) -> bytes:
+        with open(local_path, "rb") as f:
+            return f.read()
 
     async def send_image_file(
         self,
@@ -1629,9 +1706,23 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         """Register a pending prompt and return its id. `extra` carries
         whatever Hermes-core-side identifiers `_consume_prompt_response`
         needs to resolve it (session_key, confirm_id, clarify_id, ...)."""
+        self._prune_expired_prompts()
         prompt_id = str(uuid.uuid4())
-        self._pending_prompts[prompt_id] = {"kind": kind, **extra}
+        self._pending_prompts[prompt_id] = _PendingPrompt(
+            kind=kind,
+            fields=extra,
+            deadline=time.monotonic() + _PROMPT_TIMEOUT_S,
+        )
         return prompt_id
+
+    def _prune_expired_prompts(self) -> None:
+        prompts = getattr(self, "_pending_prompts", None)
+        if not prompts:
+            return
+        now = time.monotonic()
+        expired = [prompt_id for prompt_id, entry in prompts.items() if entry.deadline <= now]
+        for prompt_id in expired:
+            prompts.pop(prompt_id, None)
 
     async def _send_prompt(
         self,
@@ -1841,7 +1932,12 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         return await self._send_prompt(chat_id, "choice", content, options, prompt_id, metadata)
 
     def _pop_prompt(self, prompt_id: str) -> Optional[Dict[str, Any]]:
-        return self._pending_prompts.pop(prompt_id, None)
+        entry = self._pending_prompts.pop(prompt_id, None)
+        if entry is None:
+            return None
+        if entry.deadline <= time.monotonic():
+            return None
+        return {"kind": entry.kind, **entry.fields}
 
     async def _consume_prompt_response(self, payload: Dict[str, Any]) -> None:
         """Resolve a pending prompt (#42) from its `prompt_response` frame.
@@ -2088,12 +2184,11 @@ class HermesBridgeAdapter(BasePlatformAdapter):
             if seq <= self._inbound_seen_seq:
                 logger.info("[hermes_bridge] skipping already-seen inbound seq=%s", seq)
                 return
-            # Gap detection (#41): inbound_messages has no cap or
-            # floor-tracking (only age-based pruning, unlike the
-            # gateway->phone table — see server/push.ts
-            # pruneInboundMessages) — there is no chat UI here to render a
-            # notice in, so a discontinuity in seq is surfaced as a log
-            # warning only, per this issue's AC.
+            # Gap detection (#41): inbound_messages is count-capped in the
+            # insert transaction (no floor-tracking, unlike the gateway->phone
+            # table — see server/push.ts pruneInboundMessages) — there is no
+            # chat UI here to render a notice in, so a discontinuity in seq is
+            # surfaced as a log warning only, per this issue's AC.
             #
             # Reference is the previous seq READ on this connection, falling
             # back to the durable cursor for the first one (`_inbound_seen_seq`
@@ -2253,11 +2348,15 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         if not thread_id:
             self._remember_bare_key_phone_session(bare_key_phone_session_from_payload(payload))
         if thread_id and phone_session_id:
-            self._thread_phone_session[thread_id] = phone_session_id
+            _remember_bounded(
+                self._thread_phone_session, thread_id, phone_session_id, _THREAD_PHONE_SESSION_LIMIT
+            )
         elif thread_id and is_continuation_thread(thread_id):
             derived = phone_session_from_continuation_thread(thread_id)
             if derived:
-                self._thread_phone_session[thread_id] = derived
+                _remember_bounded(
+                    self._thread_phone_session, thread_id, derived, _THREAD_PHONE_SESSION_LIMIT
+                )
                 phone_session_id = phone_session_id or derived
         if thread_id and source_profile:
             thread_profiles = getattr(self, "_thread_core_profile", {})
@@ -2268,7 +2367,10 @@ class HermesBridgeAdapter(BasePlatformAdapter):
                     thread_profiles.pop(next(iter(thread_profiles)))
                 _save_thread_core_profiles(self._profile_id, thread_profiles)
         if isinstance(msg_id, str) and phone_session_id:
-            self._message_session_id[msg_id] = phone_session_id
+            self._message_session_id = getattr(self, "_message_session_id", {})
+            _remember_bounded(
+                self._message_session_id, msg_id, phone_session_id, _MESSAGE_SESSION_LIMIT
+            )
         content = payload["content"]
         pending_handoffs = getattr(self, "_pending_handoffs", {})
         handoff = pending_handoffs.pop(thread_id, None) if thread_id else None
@@ -2920,7 +3022,9 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         bound = await self._bind_foreign_continuation(source, source_id)
         if not bound:
             raise _RpcError("session_continue_failed")
-        self._thread_phone_session[thread_id] = source_id
+        _remember_bounded(
+            self._thread_phone_session, thread_id, source_id, _THREAD_PHONE_SESSION_LIMIT
+        )
         return {"id": source_id, "continued": True}
 
     async def _rpc_session_control_read(self, p: Dict[str, Any]) -> Any:
@@ -3120,7 +3224,10 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         count = 0
         found = False
         offset = 0
-        while not found:
+        pages = 0
+        seen_pages = set()
+        while not found and pages < _BRANCH_MAX_PAGES:
+            pages += 1
             params = {"limit": 500, "offset": offset, "order": "oldest"}
             if profile:
                 params["profile"] = profile
@@ -3130,6 +3237,14 @@ class HermesBridgeAdapter(BasePlatformAdapter):
             rows = page.get("messages", []) if isinstance(page, dict) else []
             if not isinstance(rows, list) or not rows:
                 break
+            signature = (
+                str(rows[0].get("id")) if isinstance(rows[0], dict) else repr(rows[0]),
+                str(rows[-1].get("id")) if isinstance(rows[-1], dict) else repr(rows[-1]),
+                len(rows),
+            )
+            if signature in seen_pages:
+                break
+            seen_pages.add(signature)
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -4376,9 +4491,93 @@ class HermesBridgeAdapter(BasePlatformAdapter):
             self._local_ws_lock = lock
         return lock
 
+    def _local_ws_pending_map(self) -> Dict[int, asyncio.Future]:
+        pending = getattr(self, "_local_ws_pending", None)
+        if pending is None:
+            pending = {}
+            self._local_ws_pending = pending
+        return pending
+
+    def _fail_local_ws_pending(self, exc: Optional[BaseException] = None) -> None:
+        pending = getattr(self, "_local_ws_pending", None)
+        if not pending:
+            return
+        futures = list(pending.values())
+        pending.clear()
+        for fut in futures:
+            if fut.done():
+                continue
+            try:
+                if isinstance(exc, (_RpcError, _LocalRpcError)):
+                    fut.set_exception(exc)
+                else:
+                    fut.set_exception(_RpcError("bots_unavailable"))
+            except Exception:
+                pass
+
+    def _start_local_ws_reader(self, ws: Any) -> asyncio.Task:
+        reader = getattr(self, "_local_ws_reader", None)
+        if reader is not None and not reader.done():
+            return reader
+        task = asyncio.ensure_future(self._local_ws_reader_loop(ws))
+        self._local_ws_reader = task
+        return task
+
+    async def _local_ws_reader_loop(self, ws: Any) -> None:
+        """One reader per local ws connection; demux responses by request id."""
+        try:
+            while True:
+                raw = await ws.recv()
+                try:
+                    msg = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                rid = msg.get("id")
+                if rid is None:
+                    # Server-pushed event frame, not a response to a call.
+                    continue
+                fut = self._local_ws_pending_map().pop(rid, None)
+                if fut is None or fut.done():
+                    continue
+                if "error" in msg:
+                    err = msg.get("error")
+                    if isinstance(err, dict):
+                        fut.set_exception(
+                            _LocalRpcError(
+                                int(err.get("code") or 0),
+                                str(err.get("message") or "error"),
+                            )
+                        )
+                    else:
+                        fut.set_exception(_RpcError("bots_unavailable"))
+                else:
+                    fut.set_result(msg.get("result"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if getattr(self, "_local_ws", None) is ws:
+                self._fail_local_ws_pending(exc)
+        finally:
+            if getattr(self, "_local_ws", None) is ws:
+                self._local_ws = None
+            if getattr(self, "_local_ws_reader", None) is asyncio.current_task():
+                self._local_ws_reader = None
+            self._fail_local_ws_pending()
+
     async def _close_local_ws(self) -> None:
         ws = getattr(self, "_local_ws", None)
+        reader = getattr(self, "_local_ws_reader", None)
         self._local_ws = None
+        self._local_ws_reader = None
+        self._fail_local_ws_pending()
+        if reader is not None and not reader.done() and reader is not asyncio.current_task():
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):
+                pass
         if ws is None:
             return
         try:
@@ -4389,76 +4588,110 @@ class HermesBridgeAdapter(BasePlatformAdapter):
     async def _ensure_local_ws(self) -> None:
         """Open the dashboard JSON-RPC door. Isolated from the relay socket.
 
-        Bot enablement is checked by Bot operations, not here, so Agent
-        connector health can use the same isolated local door independently.
         Connection failures raise _RpcError with offline or bots_unavailable.
+        The connection lock only serializes dialing; request/response work
+        runs concurrently through the reader task.
         """
-        if getattr(self, "_local_ws", None) is not None:
+        ws = getattr(self, "_local_ws", None)
+        if ws is not None:
+            reader = getattr(self, "_local_ws_reader", None)
+            if reader is None or reader.done():
+                self._local_ws_reader = None
+                self._start_local_ws_reader(ws)
             return
-        # This adapter does not enable multiplexed gateway credentials.
-        last_exc: Optional[Exception] = None
-        saw_dashboard = False
-        # Dashboard candidates, not ports_to_probe(): `/api/ws` is a dashboard
-        # route, and api_server's port serves no HTML to scrape a token from.
-        for port in self._api.dashboard_candidates():
-            token = await self._api.token(port)
-            if not token:
-                continue
-            saw_dashboard = True
-            url = f"ws://localhost:{port}/api/ws?token={token}"
-            try:
-                self._local_ws = await asyncio.wait_for(
-                    websockets.connect(
-                        url,
-                        max_size=32 * 1024 * 1024,
-                        ping_interval=20,
-                        ping_timeout=20,
-                    ),
-                    timeout=10,
-                )
-                logger.info("[hermes_bridge] local ws door connected on :%d", port)
-                return
-            except Exception as exc:
-                last_exc = exc
-                # Gone or refused: if this was the cached port, drop it so the
-                # next candidates()/listening() pass re-discovers (never keep
-                # pinning a dead or foreign-profile dashboard).
-                if self._api.port == port:
-                    self._api.drop_port_cache(port)
-                logger.debug("[hermes_bridge] local ws connect :%d failed: %s", port, exc)
-                continue
-        if not saw_dashboard:
-            raise _RpcError("offline")
-        raise _RpcError("bots_unavailable") from last_exc
-
-    async def _local_rpc(self, method: str, params: Dict[str, Any]) -> Any:
-        """One JSON-RPC call on the local door. Correlates by id; skips events."""
         async with self._get_local_ws_lock():
-            await self._ensure_local_ws()
-            rid = getattr(self, "_local_ws_next_id", 1)
-            self._local_ws_next_id = rid + 1
-            req = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n"
-            try:
-                await self._local_ws.send(req)
-                while True:
-                    raw = await asyncio.wait_for(self._local_ws.recv(), timeout=30)
-                    msg = json.loads(raw)
-                    if msg.get("id") != rid:
-                        continue
-                    if "error" in msg:
-                        err = msg.get("error")
-                        if isinstance(err, dict):
-                            raise _LocalRpcError(
-                                int(err.get("code") or 0),
-                                str(err.get("message") or "error"),
-                            )
-                        raise _RpcError("bots_unavailable")
-                    return msg.get("result")
-            except (_RpcError, _LocalRpcError):
-                raise
-            except Exception as exc:
+            ws = getattr(self, "_local_ws", None)
+            if ws is not None:
+                reader = getattr(self, "_local_ws_reader", None)
+                if reader is None or reader.done():
+                    self._local_ws_reader = None
+                    self._start_local_ws_reader(ws)
+                return
+            # This adapter does not enable multiplexed gateway credentials.
+            last_exc: Optional[Exception] = None
+            saw_dashboard = False
+            # Dashboard candidates, not ports_to_probe(): `/api/ws` is a
+            # dashboard route, and api_server's port serves no HTML to scrape
+            # a token from. Discovery runs off the event loop.
+            for port in await self._api.dashboard_candidates_async():
+                token = await self._api.token(port)
+                if not token:
+                    continue
+                saw_dashboard = True
+                url = f"ws://localhost:{port}/api/ws?token={token}"
+                try:
+                    connected = await asyncio.wait_for(
+                        websockets.connect(
+                            url,
+                            max_size=32 * 1024 * 1024,
+                            ping_interval=20,
+                            ping_timeout=20,
+                        ),
+                        timeout=10,
+                    )
+                    self._local_ws = connected
+                    self._start_local_ws_reader(connected)
+                    logger.info("[hermes_bridge] local ws door connected on :%d", port)
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    # Gone or refused: if this was the cached port, drop it so
+                    # the next candidates()/listening() pass re-discovers
+                    # (never keep pinning a dead or foreign-profile dashboard).
+                    if self._api.port == port:
+                        self._api.drop_port_cache(port)
+                    logger.debug("[hermes_bridge] local ws connect :%d failed: %s", port, exc)
+                    continue
+            if not saw_dashboard:
+                raise _RpcError("offline")
+            raise _RpcError("bots_unavailable") from last_exc
+
+    async def _local_rpc(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """One JSON-RPC call on the local door, demultiplexed by request id."""
+        await self._ensure_local_ws()
+        ws = getattr(self, "_local_ws", None)
+        if ws is None:
+            raise _RpcError("bots_unavailable")
+        reader = getattr(self, "_local_ws_reader", None)
+        if reader is None or reader.done():
+            self._local_ws_reader = None
+            self._start_local_ws_reader(ws)
+        pending = self._local_ws_pending_map()
+        rid = getattr(self, "_local_ws_next_id", 1)
+        self._local_ws_next_id = rid + 1
+        req = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        pending[rid] = fut
+        limit = timeout if timeout is not None else getattr(
+            self, "_local_rpc_timeout_s", _LOCAL_RPC_TIMEOUT_S
+        )
+
+        async def _exchange() -> Any:
+            await ws.send(req)
+            return await fut
+
+        try:
+            return await asyncio.wait_for(_exchange(), timeout=limit)
+        except asyncio.TimeoutError as exc:
+            raise _RpcError("bots_unavailable") from exc
+        except (_RpcError, _LocalRpcError):
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if getattr(self, "_local_ws", None) is ws:
                 await self._close_local_ws()
-                raise _RpcError("bots_unavailable") from exc
+            raise _RpcError("bots_unavailable") from exc
+        finally:
+            pending.pop(rid, None)
+            if not fut.done():
+                fut.cancel()
 
     async def _rpc_bots_list(self, p: Dict[str, Any]) -> Any:
         """Roster of bot-managed core-profiles on this laptop."""
@@ -4755,6 +4988,7 @@ class HermesBridgeAdapter(BasePlatformAdapter):
 
         while self._should_run:
             try:
+                self._prune_expired_prompts()
                 from tools import write_approval as wa
 
                 for subsystem in (wa.MEMORY, wa.SKILLS):
@@ -4828,7 +5062,7 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("[hermes_bridge] blob download failed for %s: %s", blob_id, exc)
             return None
-        return open_blob(self._profile_id, sealed, self._psk)
+        return await asyncio.to_thread(open_blob, self._profile_id, sealed, self._psk)
 
     async def _download_attachments_to_media(
         self, attachments: List[Dict[str, Any]]
@@ -4860,10 +5094,15 @@ class HermesBridgeAdapter(BasePlatformAdapter):
                 blob_id, att.get("name"), mime, plaintext
             )
             out_path = os.path.join(_INBOUND_MEDIA_DIR, filename)
+            media_dir = _INBOUND_MEDIA_DIR
+
+            def _write_attachment(path=out_path, directory=media_dir, data=plaintext):
+                os.makedirs(directory, exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+
             try:
-                os.makedirs(_INBOUND_MEDIA_DIR, exist_ok=True)
-                with open(out_path, "wb") as f:
-                    f.write(plaintext)
+                await asyncio.to_thread(_write_attachment)
             except OSError as exc:
                 logger.warning("[hermes_bridge] failed to write attachment to disk: %s", exc)
                 continue

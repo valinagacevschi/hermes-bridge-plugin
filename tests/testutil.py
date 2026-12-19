@@ -244,6 +244,8 @@ def make_adapter(psk: bytes = PSK, profile_id: str = PROFILE):
         adapter._active_threads = set()
         # Constructor default (adapter.__init__); tests override per case.
         adapter._relay_url = "ws://localhost:8082"
+        adapter._local_ws_reader = None
+        adapter._local_ws_pending = {}
         # Default harness is multiplex so roster tests that patch
         # recorded_served_profiles keep working; standalone cases set False.
         adapter.gateway_runner = type(

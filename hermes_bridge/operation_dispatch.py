@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import urllib.error
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 
@@ -141,7 +142,7 @@ class OperationDispatcher:
 
     def __init__(self, host: Any):
         self._host = host
-        self._seen_rpc_ids: Dict[str, float] = {}
+        self._seen_rpc_ids: Dict[str, float] = OrderedDict()
 
     async def dispatch(self, payload: Dict[str, Any]) -> None:
         rpc = payload.get("rpc") or {}
@@ -179,14 +180,19 @@ class OperationDispatcher:
             return False
         loop = asyncio.get_event_loop()
         now = loop.time()
-        duplicate = rpc_id in self._seen_rpc_ids
-        self._seen_rpc_ids[rpc_id] = now
+        seen = self._seen_rpc_ids
         cutoff = now - _RPC_DEDUP_WINDOW_S
-        self._seen_rpc_ids = {
-            key: received_at
-            for key, received_at in self._seen_rpc_ids.items()
-            if received_at >= cutoff
-        }
+        # Entries are insertion/refresh ordered, so expired ones sit at the
+        # front: prune incrementally instead of rebuilding the whole map.
+        while seen:
+            oldest_key = next(iter(seen))
+            if seen[oldest_key] >= cutoff:
+                break
+            seen.pop(oldest_key, None)
+        duplicate = rpc_id in seen
+        seen[rpc_id] = now
+        if isinstance(seen, OrderedDict):
+            seen.move_to_end(rpc_id)
         return duplicate
 
     def _handler(self, method: str) -> Optional[Callable[[Dict[str, Any]], Awaitable[Any]]]:

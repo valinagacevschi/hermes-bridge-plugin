@@ -140,6 +140,61 @@ class PairScriptTest(StubRelayCase):
         env = pair.read_env(self.home / ".env")
         self.assertEqual(env["HERMES_BRIDGE_ALLOWED_USERS"], "mobile,someone")
 
+    def test_persists_one_dashboard_session_token_for_the_bridge(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
+            os.environ.pop("HERMES_SESSION_TOKEN", None)
+            self._run()
+            os.environ.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
+            self._run()
+
+        env = pair.read_env(self.home / ".env")
+        token = env.get("HERMES_DASHBOARD_SESSION_TOKEN")
+        self.assertTrue(token, "pairing must persist a dashboard session token")
+        self.assertEqual(
+            (self.home / ".env").read_text().count("HERMES_DASHBOARD_SESSION_TOKEN"),
+            1,
+            "re-pairing must not duplicate the token",
+        )
+
+    def test_persists_process_env_dashboard_token_when_env_file_lacks_it(self):
+        with patch.dict(os.environ, {"HERMES_DASHBOARD_SESSION_TOKEN": "shell-token"}, clear=False):
+            os.environ.pop("HERMES_SESSION_TOKEN", None)
+            before = pair.readiness_checks(self.home, pair.read_env(self.home / ".env"))
+            self._run()
+            after = pair.readiness_checks(self.home, pair.read_env(self.home / ".env"))
+            self._run()
+            token_count = (self.home / ".env").read_text().count(
+                "HERMES_DASHBOARD_SESSION_TOKEN"
+            )
+
+        env = pair.read_env(self.home / ".env")
+        self.assertEqual(env.get("HERMES_DASHBOARD_SESSION_TOKEN"), "shell-token")
+        self.assertEqual(token_count, 1, "re-pairing must not duplicate the token")
+        before_status = next(
+            status for status, label, _ in before if "dashboard session token" in label
+        )
+        after_status = next(
+            status for status, label, _ in after if "dashboard session token" in label
+        )
+        self.assertEqual(before_status, pair.FAIL)
+        self.assertEqual(after_status, pair.OK)
+
+    def test_readiness_reports_dashboard_session_token(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
+            before = pair.readiness_checks(self.home, pair.read_env(self.home / ".env"))
+            self._run()
+            after = pair.readiness_checks(self.home, pair.read_env(self.home / ".env"))
+        before_status = next(
+            status for status, label, _ in before if "dashboard session token" in label
+        )
+        after_status = next(
+            status for status, label, _ in after if "dashboard session token" in label
+        )
+        self.assertEqual(before_status, pair.FAIL)
+        self.assertEqual(after_status, pair.OK)
+
     def test_check_flag_reports_without_minting_an_invite(self):
         """`--check` is the diagnose-an-existing-install path: no relay call."""
         with patch.object(sys, "argv", ["pair.py", "--check"]):
