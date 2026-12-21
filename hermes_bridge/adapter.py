@@ -17,8 +17,11 @@ import os
 import random
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 import uuid
@@ -61,6 +64,7 @@ from .crypto import load_psk, open_blob, open_frame, seal, seal_blob
 from .local_api import API_SERVER_PORT, SESSION_HEADER, LocalApi
 from .local_progress import LocalTurnProgress
 from .operation_dispatch import OperationDispatcher, _LocalRpcError, _RpcError, _http_error_detail
+from .pair import read_env
 from .pair_command import register_pair_command
 from .session_continue import (
     bare_key_phone_session_from_payload,
@@ -566,6 +570,82 @@ def _inbound_attachment_filename(
 _INBOUND_CURSOR_DIR = os.path.join(os.path.expanduser("~"), ".hermes", "platforms", "hermes_bridge")
 
 
+class _RelayIdentity(NamedTuple):
+    relay_url: str
+    profile_id: str
+    api_key: str
+
+
+_RELAY_ENV_KEYS = ("HERMES_BRIDGE_RELAY_URL", "HERMES_BRIDGE_PROFILE_ID", "HERMES_BRIDGE_API_KEY")
+
+
+def _relay_identity() -> _RelayIdentity:
+    """Relay credentials from the Hermes home the PSK is loaded from.
+
+    A multiplexed gateway builds one adapter per profile in that profile's
+    scope, but it scopes only ``get_hermes_home()`` and ``get_secret()``, not
+    ``os.environ``. Raw ``os.getenv`` made every secondary profile connect
+    as the launch profile with its own (different) PSK: extra relay sockets
+    that could not decrypt anything and hid a sleeping laptop from the phone.
+    Only the launch profile may fall back to the process environment.
+    """
+    launch_home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = Path(get_hermes_home())
+    except (ImportError, RuntimeError):
+        home = launch_home
+    file_values = read_env(home / ".env")
+    is_launch = home.expanduser().resolve() == launch_home.expanduser().resolve()
+    values = [
+        (os.getenv(key) or file_values.get(key, "")) if is_launch else file_values.get(key, "")
+        for key in _RELAY_ENV_KEYS
+    ]
+    return _RelayIdentity(*values)
+
+
+# Process-wide, not module-wide: a multiplexed gateway imports this plugin once
+# per profile home (hermes_bridge__home_<hash>), so module globals are not shared.
+# `owners`: relay profile_id -> the adapter that owns its relay socket.
+# `keep_awake`: macOS idle-sleep assertion held while any relay socket is owned.
+# A Mac on battery idle-sleeps after a minute by default, and the phone's RPCs
+# then time out against a frozen gateway. `-w <pid>` ends it with this process;
+# a closed lid still sleeps.
+_PROCESS_STATE = sys.modules.setdefault(
+    "_hermes_bridge_process_state", types.ModuleType("_hermes_bridge_process_state")
+)
+if not hasattr(_PROCESS_STATE, "owners"):
+    _PROCESS_STATE.owners = {}
+    _PROCESS_STATE.keep_awake = None
+
+
+def _claim_relay_profile(adapter: Any) -> bool:
+    state = _PROCESS_STATE
+    owner = state.owners.setdefault(adapter._profile_id, adapter)
+    if owner is not adapter:
+        return False
+    if sys.platform == "darwin" and (state.keep_awake is None or state.keep_awake.poll() is not None):
+        try:
+            state.keep_awake = subprocess.Popen(
+                ["caffeinate", "-i", "-w", str(os.getpid())],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            logger.warning("[hermes_bridge] could not hold the Mac awake: %s", exc)
+    return True
+
+
+def _release_relay_profile(adapter: Any) -> None:
+    state = _PROCESS_STATE
+    if state.owners.get(adapter._profile_id) is adapter:
+        del state.owners[adapter._profile_id]
+    if not state.owners and state.keep_awake is not None:
+        state.keep_awake.terminate()
+        state.keep_awake = None
+
+
 def _inbound_cursor_path(profile_id: str) -> str:
     return os.path.join(_INBOUND_CURSOR_DIR, f"inbound_cursor_{profile_id}.txt")
 
@@ -700,9 +780,10 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         self._ws = None
         self._run_task: Optional[asyncio.Task] = None
         self._should_run = False
-        self._relay_url: str = os.getenv("HERMES_BRIDGE_RELAY_URL", "ws://localhost:8082")
-        self._profile_id: str = os.getenv("HERMES_BRIDGE_PROFILE_ID", "")
-        self._api_key: str = os.getenv("HERMES_BRIDGE_API_KEY", "")
+        identity = _relay_identity()
+        self._relay_url: str = identity.relay_url or "ws://localhost:8082"
+        self._profile_id: str = identity.profile_id
+        self._api_key: str = identity.api_key
         self._psk: bytes = load_psk()  # raises RuntimeError if absent — hard fail on startup
         self._rpc_dispatcher = OperationDispatcher(self)
         # run_id → asyncio.Task; cancelled on disconnect or runs.stop.
@@ -821,6 +902,16 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         if is_reconnect and self._run_task is not None and not self._run_task.done():
             # Supervisor already owns reconnection — just report current state.
             return self._ws is not None
+        if not self._profile_id:
+            logger.error("[hermes_bridge] this profile is not paired (no HERMES_BRIDGE_PROFILE_ID in its .env)")
+            return False
+        if not _claim_relay_profile(self):
+            logger.error(
+                "[hermes_bridge] another adapter in this process already serves relay profile %s — "
+                "not opening a second socket",
+                self._profile_id,
+            )
+            return False
         await self._api.start()
         ok = await self._connect_ws()
         self._run_task = asyncio.ensure_future(self._run_loop())
@@ -913,6 +1004,7 @@ class HermesBridgeAdapter(BasePlatformAdapter):
         return op in CapabilityDescriptor.LEGACY_OPS
 
     async def disconnect(self) -> None:
+        _release_relay_profile(self)
         self._should_run = False
         self._running = False
         for task in list(self._active_run_tasks.values()):
@@ -5355,9 +5447,8 @@ class HermesBridgeAdapter(BasePlatformAdapter):
 # ------------------------------------------------------------------
 
 def _check_requirements() -> bool:
-    return bool(
-        os.getenv("HERMES_BRIDGE_RELAY_URL") and os.getenv("HERMES_BRIDGE_PROFILE_ID")
-    )
+    identity = _relay_identity()
+    return bool(identity.relay_url and identity.profile_id)
 
 
 def register(ctx) -> None:
