@@ -11,6 +11,7 @@ TypeScript counterpart: lib/crypto.ts (must match byte-for-byte).
 
 import base64
 import json
+import logging
 import os
 import time
 from collections import deque
@@ -31,6 +32,8 @@ REPLAY_WINDOW_S = 60.0
 # LRU nonce-dedup cache — keeps the last 256 nonces to detect immediate replays.
 MAX_NONCE_CACHE = 256
 _nonce_cache: deque = deque(maxlen=MAX_NONCE_CACHE)
+
+logger = logging.getLogger(__name__)
 
 
 def _build_aad(profile_id: str, direction: str) -> bytes:
@@ -123,6 +126,7 @@ def open_frame(
         )
     except Exception:
         # Decryption failure (bad key, tampered, wrong direction/profile)
+        logger.warning("[hermes_bridge] open_frame: AEAD decrypt failed (key/profile/direction)")
         return None
 
     try:
@@ -136,10 +140,12 @@ def open_frame(
         return None
     age_s = abs(time.time() - ts / 1000.0)
     if not allow_stale and age_s > REPLAY_WINDOW_S:
+        logger.warning("[hermes_bridge] open_frame: stale frame, age %.1fs", age_s)
         return None
 
     # Replay defense: nonce dedup
     if nonce in _nonce_cache:
+        logger.warning("[hermes_bridge] open_frame: nonce replay")
         return None
     _nonce_cache.append(nonce)
 

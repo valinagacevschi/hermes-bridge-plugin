@@ -98,6 +98,22 @@ class PairScriptTest(StubRelayCase):
         self.assertEqual(psk.stat().st_mode & 0o777, 0o600)
         self.assertIn("EXISTING=1", (self.home / ".env").read_text())
 
+    def test_persists_one_dashboard_session_token_for_the_bridge(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
+            os.environ.pop("HERMES_SESSION_TOKEN", None)
+            self._run()
+            self._run()
+
+        env = pair.read_env(self.home / ".env")
+        token = env.get("HERMES_DASHBOARD_SESSION_TOKEN")
+        self.assertTrue(token, "pairing must persist a dashboard session token")
+        self.assertEqual(
+            (self.home / ".env").read_text().count("HERMES_DASHBOARD_SESSION_TOKEN"),
+            1,
+            "re-pairing must not duplicate the token",
+        )
+
     def test_authorizes_the_adapter_sender_with_hermes(self):
         """Without this, Hermes default-denies the phone's first message and
         answers with a pairing code instead of a reply."""
